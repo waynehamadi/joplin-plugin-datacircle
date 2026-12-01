@@ -7,6 +7,7 @@
 // Live (the default) checks each table against the API's own answer to the same call. --stand-in serves /v1 from a server of its own
 // on 127.0.0.1 and checks what the user sees when the API refuses, is busy or is down, and that an answer is kept 10 minutes.
 // --rich-text runs the commands in the Rich Text editor. --profile <dir> keeps a profile (a fresh one under /tmp by default).
+// --from-repo installs it as a user does once it is published: Tools > Options > Plugins, a search for Datacircle in Joplin's plugin repository, Install.
 
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -25,6 +26,7 @@ const { values: opt } = parseArgs({ options: {
 	'rich-text': { type: 'boolean', default: false },
 	'stand-in': { type: 'boolean', default: false },
 	'no-install': { type: 'boolean', default: false },
+	'from-repo': { type: 'boolean', default: false },
 	shots: { type: 'string' },
 } });
 
@@ -38,7 +40,7 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'joplin-dc-'));
 const profile = opt.profile || path.join(tmp, 'profile');
 const home = opt.home || path.join(tmp, 'home');
 fs.mkdirSync(path.join(profile, 'plugins'), { recursive: true });
-if (!opt['no-install']) fs.copyFileSync(opt.jpl, path.join(profile, 'plugins', 'dev.datacircle.joplin.jpl'));
+if (!opt['no-install'] && !opt['from-repo']) fs.copyFileSync(opt.jpl, path.join(profile, 'plugins', 'dev.datacircle.joplin.jpl'));
 
 // The stand-in API: each address's answer from `routes`, every call counted.
 const hits = [];
@@ -72,6 +74,35 @@ if (standIn) {
 	const d = new DatabaseSync(path.join(profile, 'database.sqlite'), { timeout: 10000 });
 	d.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').run('plugin-dev.datacircle.joplin.apiAddress', `http://127.0.0.1:${standIn.address().port}/v1`);
 	d.close();
+}
+
+// From Joplin's plugin repository: Tools > Options > Plugins, its search, Install; the plugin runs once Joplin starts again.
+if (opt['from-repo']) {
+	const first = await start({ exe: opt.exe, profile, home, settings, log });
+	const p = first.page;
+	try {
+		await p.waitForFunction(() => !!document.body && /Welcome/.test(document.body.innerText), null, { timeout: 300000 });
+		await sleep(3000);
+		await p.evaluate(() => {
+			let hit;
+			const walk = (items) => items.forEach((i) => { if (i.label === 'Options') hit = i; if (i.submenu) walk(i.submenu.items); });
+			walk(window.require('@electron/remote').Menu.getApplicationMenu().items);
+			hit.click();
+		});
+		await p.getByText('Plugins', { exact: true }).first().click({ timeout: 60000 });
+		const search = p.locator('input[placeholder="Search for plugins..."]');
+		await search.waitFor({ timeout: 120000 });
+		await search.fill('Datacircle');
+		const card = p.locator('div', { hasText: /^Datacircle\s*v?\d/ }).filter({ has: p.getByRole('button', { name: 'Install' }) }).last();
+		await card.waitFor({ timeout: 120000 });
+		if (opt.shots) await p.screenshot({ path: path.join(opt.shots, 'repo-search.png') }).catch(() => {});
+		await card.getByRole('button', { name: 'Install' }).click();
+		await p.waitForFunction(() => /Installed|Restart/i.test(document.body.innerText), null, { timeout: 120000 });
+		for (let i = 0; i < 120 && !fs.readdirSync(path.join(profile, 'plugins')).some((f) => f.startsWith('dev.datacircle.joplin')); i++) await sleep(500);
+		const got = fs.readdirSync(path.join(profile, 'plugins'));
+		assert.ok(got.some((f) => f.startsWith('dev.datacircle.joplin')), `the plugins folder holds ${got}`);
+		ok(`found by a search for Datacircle in Joplin's plugin repository and installed: ${got.join(', ')}`);
+	} finally { await first.stop(); }
 }
 
 const j = await start({ exe: opt.exe, profile, home, settings, log });
